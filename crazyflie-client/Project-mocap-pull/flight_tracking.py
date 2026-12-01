@@ -1,11 +1,15 @@
 ###################################
 # IMPORTS
 
+import time
+import numpy as np
 import json
 import os
-import clients_battle
-from ae483.clients import QualisysClient
+from clients_tracking import QualisysClient
+# from ae483.clients import QualisysClient
 from ae483.myclients import MyCrazyflieClient
+from ae483.mytools import *
+from tracking import tracking_step, travel_direction
 
 
 ###################################
@@ -21,7 +25,7 @@ uri = 'radio://0/36/2M/E7E7E7E7E7'
 # deck in the motion capture system. If your marker deck number is X, this name
 # should be 'marker_deck_X'.
 pursuer = 'marker_deck_30'
-# runner = 'marker_deck_16'
+runner = '74-RB3'
 
 # Specify the marker IDs that correspond to your active marker deck in the
 # motion capture system. If your marker deck number is X, these IDs should be
@@ -35,7 +39,7 @@ marker_deck_ids = [31, 32, 33, 34]
 use_mocap = True
 
 # Specify whether or not to use a custom controller
-use_controller = True
+use_controller = False
 
 # Specify whether or not to use a custom observer
 use_observer = False
@@ -87,12 +91,35 @@ variables = [
     'ae483log.m_4',
 ]
 
-def update_runner_target(pose):
-    global latest_runner_position
-    x, y, z, qx, qy, qz, qw = pose
-    latest_runner_position = (x,y,z)
-    print(latest_runner_position)
+# Follow 0.3 m behind the runner's horizontal travel direction.
+follow_distance = 0.4
 
+# Height at which the pursuer flies while tracking (meters)
+tracking_height = 0.5
+
+# How long to track the runner (seconds)
+tracking_duration = 30.0
+
+# The pursuer's setpoint is always kept inside this box (meters)
+box_min = np.array([-5.0, -5.0, 0.0])
+box_max = np.array([ 5.0,  5.0, 1.00])
+
+# Largest change in the setpoint per loop (meters). At 10 Hz, 0.05 m per loop
+# limits the setpoint to moving at 0.5 m/s.
+max_step = 0.05
+
+# The pursuer's setpoint is kept at least this far from the runner (meters,
+# measured in the horizontal plane). If the straight path to the target would
+# pass closer than this, the setpoint walks around the runner instead.
+min_separation = 0.3
+
+# If the pursuer's own motion capture data are older than this (seconds), its
+# state estimate is no longer being corrected, so stop tracking and land
+pursuer_max_age = 0.3
+
+# Before takeoff, the drone's state estimate must agree with motion capture to
+# within this distance (meters), or the flight is aborted
+max_estimate_error = 0.1
 
 ###################################
 # FLIGHT CODE
@@ -108,8 +135,6 @@ if gains_filename is not None:
     gains = gains_file['gains']
     gains_created = gains_file['created']
     print(f'Using {len(gains)} gains from {gains_filename}, written {gains_created}')
-
-
 
 # Create and start the client that will connect to the drone
 drone_client = MyCrazyflieClient(
@@ -142,54 +167,91 @@ try:
 
     # Create and start the client that will connect to the motion capture system
     if use_mocap:
-        mocap_client = QualisysClient([{'name': pursuer, 'callback': drone_client.send_pose}])
-                                    #    {'name': runner, 'callback' : drone_client.send_pose}])
+        mocap_client = QualisysClient([{'name': pursuer, 'callback': drone_client.send_pose},
+                                       {'name': runner, 'callback' : None}])
 
     # Arm the drone. Brushless drones will not spin their motors until they are
     # armed. Brushed drones do not need to be armed, but arming them does no
     # harm, so the same flight code works for both.
-
-    from threading import Thread
-    Thread(target=mocap_client.monitor,
-        kwargs={'names': [runner], 'duration': 5., 'rate_hz': 5.},
-        daemon=True).start()
-
     drone_client.arm()
 
-
-
-
-    # Pause before takeoff
     drone_client.stop(1.0)
 
 
-    # Hover for ten seconds
-    drone_client.move(0.0, 0.0, 0.20, 0.0, 3.0)
+    # Make sure both drones are visible to the motion capture system before
+    # flying. This raises an exception (and so never takes off) if either
+    # rigid body is missing.
+    mocap_client.wait_for_data(pursuer)
+    mocap_client.wait_for_data(runner)
 
-    # Pause after landing
+    posi_p, _, _ = mocap_client.get_latest(pursuer, max_age=pursuer_max_age)
+    if posi_p is None:
+        raise RuntimeError('No MoCap data found for pursuer')
+    position = np.array(posi_p[:3], dtype=float)
+    if np.any(position[:2] < box_min[:2]) or np.any(position[:2] > box_max[:2]):
+        raise RuntimeError(
+            f'Initial position {np.round(position, 3)} is outside the flight box '
+            f'(x,y must be within {box_min[:2]} .. {box_max[:2]})')
+    if not box_min[2] <= tracking_height <= box_max[2]:
+        raise ValueError('Tracking height is outside the match')
+    posi_r, runner_velocity, _ = mocap_client.get_latest(runner)
+    if posi_r is None or np.linalg.norm(position[:2] - posi_r[:2]) < min_separation:
+        raise RuntimeError('Runner is missing or too close for takeoff')
 
-    drone_client.stop(1.0)
+    # Until the runner moves, use the direction from pursuer to runner.
+    runner_direction = np.array(posi_r[:2]) - position[:2]
+    runner_direction /= np.linalg.norm(runner_direction)
+    command = position.copy()
+    landing_z = position[2]  # Return to the measured starting surface height.
+    period = 0.1
 
+    # Helper to move pursuer drone
+    def send(position):
+        drone_client.cf.commander.send_position_setpoint(*position, 0.0)
 
-    # pose, vel, age = mocap_client.get_latest(runner)
-    # if pose is not None:
-    #     rx, ry, rz = pose[:3]
+    # Gradualy lower and stop drone without falling from sky
+    def descend():
+        while command[2] > landing_z:
+            command[2] = max(landing_z, command[2] - 0.1 * period)
+            send(command)
+            time.sleep(period)
+        drone_client.stop(1.0)
 
-    # drone_client.stop(5.0)
+    try:
+        # Ramp vertically from the current position instead of jumping to origin.
+        while abs(command[2] - tracking_height) > 1e-6:
+            posi_p, pursuer_velocity, _ = mocap_client.get_latest(pursuer, max_age=pursuer_max_age)
+            posi_r, runner_velocity, _ = mocap_client.get_latest(runner)
+            if posi_p is None or posi_r is None:
+                raise RuntimeError('Lost mocap during takeoff')
+            if np.linalg.norm(np.array(posi_p[:2]) - posi_r[:2]) < min_separation:
+                raise RuntimeError('Min sep during takeoff')
+            command[2] += np.clip(tracking_height - command[2], -0.01, 0.01)
+            send(command)
+            time.sleep(period)
 
+        start_time = time.time()
+        while time.time() - start_time < tracking_duration:
+            posi_p, pursuer_velocity, _ = mocap_client.get_latest(pursuer, max_age=pursuer_max_age)
+            posi_r, runner_velocity, _ = mocap_client.get_latest(runner)
+            if posi_p is None or posi_r is None:
+                print('Lost motion capture')
+                break
+            p_pursuer = np.array(posi_p[:2])
+            p_runner = np.array(posi_r[:2])
+            runner_direction = travel_direction(runner_velocity, runner_direction)
+            p_next, target, too_close = tracking_step(
+                command, p_pursuer, p_runner, runner_direction, follow_distance,
+                box_min, box_max, max_step, min_separation)
+            if too_close:
+                print('Minimum separation reached - ending pursuit')
+                break
+            command[:2] = p_next
+            send(command)
+            time.sleep(period)
+    finally:
+        descend()
 
-    # # Graceful takeoff
-    # drone_client.move(0.0, 0.0, 0.20, 0.0, 1.0)
-    # drone_client.move(0.0, 0.0, 0.35, 0.0, 1.0)
-    # drone_client.move(0.0, 0.0, 0.50, 0.0, 1.0)
-
-    # # Hover for ten seconds
-    # drone_client.move(0.0, 0.0, 0.50, 0.0, 10.0)
-
-    # # Graceful landing
-    # drone_client.move(0.0, 0.0, 0.50, 0.0, 1.0)
-    # drone_client.move(0.0, 0.0, 0.35, 0.0, 1.0)
-    # drone_client.move(0.0, 0.0, 0.20, 0.0, 1.0)
 
 except KeyboardInterrupt:
     print('\nInterrupted - stopping the motors and saving whatever data were collected.')
